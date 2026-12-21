@@ -16,11 +16,18 @@ const ctx: any = {
   },
 }
 
-const assistant = (id: string, sessionID = "s1") => ({ type: "message.updated", properties: { info: { id, sessionID, role: "assistant" } } })
+const assistant = (id: string, sessionID = "s1", extra: Record<string, unknown> = {}) => ({
+  type: "message.updated",
+  properties: { info: { id, sessionID, role: "assistant", ...extra } },
+})
 const user = (id: string, sessionID = "s1") => ({ type: "message.updated", properties: { info: { id, sessionID, role: "user" } } })
 const text = (messageID: string, t: string, sessionID = "s1") => ({
   type: "message.part.updated",
   properties: { part: { type: "text", sessionID, messageID, text: t } },
+})
+const status = (type: "busy" | "idle" | "retry", sessionID = "s1") => ({
+  type: "session.status",
+  properties: { sessionID, status: { type } },
 })
 const idle = (sessionID?: string) => ({ type: "session.idle", properties: sessionID ? { sessionID } : {} })
 
@@ -84,8 +91,18 @@ describe("opencode-bark-notify", () => {
     await hooks.event({ event: assistant("a1") })
     await hooks.event({ event: text("a1", "first") })
     await hooks.event({ event: idle("s1") })
+    await hooks.event({ event: status("busy", "s1") })
     await hooks.event({ event: idle("s1") })
     expect(sent().map((s) => s.body.body)).toEqual(["first", "Task completed"])
+  })
+
+  it("deduplicates consecutive session.idle events without a new turn in between", async () => {
+    const hooks: any = await BarkNotifyPlugin(ctx, { barkKey: "KEY" } as any)
+    await hooks.event({ event: status("busy", "s1") })
+    await hooks.event({ event: assistant("a1") })
+    await hooks.event({ event: text("a1", "done") })
+    await Promise.all([hooks.event({ event: idle("s1") }), hooks.event({ event: idle("s1") })])
+    expect(sent().map((s) => s.body.body)).toEqual(["done"])
   })
 
   it("titles with the folder name when the project has no id (not a git repo)", async () => {
@@ -152,11 +169,54 @@ describe("opencode-bark-notify", () => {
     expect(sent()[0].body).toMatchObject({ subtitle: "✅ Responded", body: "worked around it" })
   })
 
-  it("does not report a user cancel as an error", async () => {
+  it("sends no notification when the user cancels a turn (including duplicate idle events)", async () => {
     const hooks: any = await BarkNotifyPlugin(ctx, { barkKey: "KEY" } as any)
-    await hooks.event({ event: { type: "session.error", properties: { sessionID: "s1", error: { name: "MessageAbortedError", data: { message: "Aborted" } } } } })
+    await hooks.event({ event: status("busy", "s1") })
+    await hooks.event({ event: assistant("a1") })
+    await hooks.event({ event: text("a1", "partial text before esc") })
+    await hooks.event({
+      event: { type: "session.error", properties: { sessionID: "s1", error: { name: "MessageAbortedError", data: { message: "Aborted" } } } },
+    })
+    // OpenCode emits idle from SessionProcessor.halt, then cleanup message.updated, then a second idle from Runner.cancel.
     await hooks.event({ event: idle("s1") })
-    expect(sent()[0].body.subtitle).toBe("✅ Responded")
+    await hooks.event({
+      event: assistant("a1", "s1", { error: { name: "MessageAbortedError" }, time: { completed: Date.now() } }),
+    })
+    await hooks.event({ event: idle("s1") })
+    expect(sent()).toEqual([])
+
+    // A subsequent normal turn notifies as usual.
+    await hooks.event({ event: status("busy", "s1") })
+    await hooks.event({ event: assistant("a2") })
+    await hooks.event({ event: text("a2", "real reply") })
+    await hooks.event({ event: idle("s1") })
+    expect(sent().map((s) => [s.body.subtitle, s.body.body])).toEqual([["✅ Responded", "real reply"]])
+  })
+
+  it("sends no notification when cancelled before streaming (aborted only on message.updated)", async () => {
+    const hooks: any = await BarkNotifyPlugin(ctx, { barkKey: "KEY" } as any)
+    await hooks.event({ event: status("busy", "s1") })
+    await hooks.event({ event: assistant("a1") })
+    await hooks.event({
+      event: assistant("a1", "s1", { error: { name: "MessageAbortedError" }, time: { completed: Date.now() } }),
+    })
+    await hooks.event({ event: idle("s1") })
+    expect(sent()).toEqual([])
+  })
+
+  it("does not follow ❌ Error with a spurious ✅ Responded on duplicate session.idle", async () => {
+    const hooks: any = await BarkNotifyPlugin(ctx, { barkKey: "KEY" } as any)
+    await hooks.event({ event: status("busy", "s1") })
+    await hooks.event({ event: assistant("a1") })
+    await hooks.event({
+      event: { type: "session.error", properties: { sessionID: "s1", error: { name: "APIError", data: { message: "rate limited" } } } },
+    })
+    await hooks.event({ event: idle("s1") })
+    await hooks.event({
+      event: assistant("a1", "s1", { error: { name: "APIError" }, time: { completed: Date.now() } }),
+    })
+    await hooks.event({ event: idle("s1") })
+    expect(sent().map((s) => [s.body.subtitle, s.body.body])).toEqual([["❌ Error", "rate limited"]])
   })
 
   it("sends a session-less error right away", async () => {
@@ -177,6 +237,7 @@ describe("opencode-bark-notify", () => {
     await hooks.event({ event: assistant("a1") })
     await hooks.event({ event: text("a1", "# Title\n- item") })
     await hooks.event({ event: idle("s1") })
+    await hooks.event({ event: status("busy", "s1") })
     await hooks.event({ event: idle("s1") })
     expect(sent()[0].body).not.toHaveProperty("markdown")
     expect(sent()[1].body).not.toHaveProperty("markdown")

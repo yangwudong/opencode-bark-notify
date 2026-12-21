@@ -73,7 +73,7 @@ export BARK_KEY="你的BARK设备KEY"
 | Session 完成 | **✅ Responded** | agent 最后一条回复（≤500字） |
 | 需要权限 | **🔐 Wait for Permission** | 权限类型 + 匹配模式 |
 | 需要回答 | **❓ Input Needed** | 问题内容 |
-| Session 出错 | **❌ Error** | 错误信息（代替 ✅ 发送；手动取消不算出错） |
+| Session 出错 | **❌ Error** | 错误信息（代替 ✅ 发送；手动取消不推送通知） |
 
 ## 与桌面通知配合
 

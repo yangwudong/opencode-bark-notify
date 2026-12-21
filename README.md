@@ -91,7 +91,7 @@ Restart OpenCode.
 | Session complete | **✅ Responded** | The agent's last reply (up to 500 chars) |
 | Permission request | **🔐 Wait for Permission** | Permission type + patterns |
 | Question | **❓ Input Needed** | The question text |
-| Session failed | **❌ Error** | The error message (sent instead of ✅; cancelling is not an error) |
+| Session failed | **❌ Error** | The error message (sent instead of ✅; cancelling sends no notification) |
 
 ## Pairing with desktop notifications
 

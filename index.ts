@@ -82,7 +82,13 @@ export const BarkNotifyPlugin: Plugin = async ({ project, client, directory }, c
   // Only assistant text is worth sending; user prompts arrive as text parts too.
   // `error` is set by session.error and cleared by any later reply text, so an error the
   // session recovers from (compaction, a file that failed to attach) does not turn ✅ into ❌.
-  const sessions = new Map<string, { assistantMessages: Set<string>; lastMessage: string; error?: string }>()
+  // `aborted` suppresses the idle notification when the user cancels a turn (Esc).
+  // `idle` deduplicates back-to-back session.idle events (OpenCode emits idle twice on cancel
+  // and on LLM errors: once from the processor halt and once from the runner exiting).
+  const sessions = new Map<
+    string,
+    { assistantMessages: Set<string>; lastMessage: string; error?: string; aborted?: boolean; idle?: boolean }
+  >()
   const state = (sid: string) => {
     let s = sessions.get(sid)
     if (!s) sessions.set(sid, (s = { assistantMessages: new Set(), lastMessage: "" }))
@@ -135,9 +141,27 @@ export const BarkNotifyPlugin: Plugin = async ({ project, client, directory }, c
 
   return {
     event: async ({ event }: { event: any }) => {
+      if (event.type === "session.status") {
+        const { sessionID: sid, status } = event.properties || {}
+        if (sid && status?.type && status.type !== "idle") {
+          const s = state(sid)
+          s.idle = false
+          s.aborted = false
+        }
+      }
+
       if (event.type === "message.updated") {
         const info = event.properties?.info
-        if (info?.role === "assistant" && info.id && info.sessionID) state(info.sessionID).assistantMessages.add(info.id)
+        if (info?.role === "assistant" && info.sessionID) {
+          const s = state(info.sessionID)
+          if (info.id) s.assistantMessages.add(info.id)
+          if (info.error?.name === "MessageAbortedError") {
+            s.aborted = true
+          } else if (!info.time?.completed && !info.error) {
+            s.idle = false
+            s.aborted = false
+          }
+        }
       }
 
       if (event.type === "message.part.updated") {
@@ -168,19 +192,38 @@ export const BarkNotifyPlugin: Plugin = async ({ project, client, directory }, c
         await dismiss(event.properties?.requestID)
       }
 
-      // Cancelling is the user's own doing, not an error worth a push.
+      // Cancelling is the user's own doing: suppress both ❌ and the following ✅.
       if (event.type === "session.error") {
         const { sessionID: sid, error } = event.properties || {}
-        if (error?.name !== "MessageAbortedError") {
-          if (sid) state(sid).error = errorText(error)
-          else await send(undefined, "❌ Error", truncate(errorText(error), MAX_BODY_LENGTH))
+        if (error?.name === "MessageAbortedError") {
+          if (sid) state(sid).aborted = true
+        } else if (sid) {
+          const s = state(sid)
+          s.error = errorText(error)
+          s.idle = false
+        } else {
+          await send(undefined, "❌ Error", truncate(errorText(error), MAX_BODY_LENGTH))
         }
       }
 
       if (event.type === "session.idle") {
         const sid = event.properties?.sessionID
-        const { lastMessage = "", error } = (sid && sessions.get(sid)) || {}
-        if (sid) sessions.delete(sid)
+        const s = sid ? sessions.get(sid) : undefined
+        if (s?.idle) return
+
+        const { lastMessage = "", error, aborted } = s || {}
+        if (sid) {
+          // Mark idle synchronously before awaiting sessionInfo so back-to-back
+          // session.idle events cannot race and send duplicate pushes.
+          const next = state(sid)
+          next.assistantMessages.clear()
+          next.lastMessage = ""
+          next.error = undefined
+          next.aborted = false
+          next.idle = true
+        }
+
+        if (aborted) return
 
         // A subagent finishing is not the end of the task; its parent goes idle later.
         const info = await sessionInfo(sid)
